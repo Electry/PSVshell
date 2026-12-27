@@ -1,5 +1,6 @@
 #ifndef _PERF_H_
 #define _PERF_H_
+#include "activity.h"
 
 #define PSVS_CHECK_ASSIGN(struct, field, new_value) \
     if (struct.field != (new_value)) struct._has_changed = true; \
@@ -42,6 +43,8 @@ typedef struct psvs_battery_t {
 } psvs_battery_t;
 
 void psvs_perf_calc_fps();
+void psvs_perf_invalidate(void);
+const activity_t *psvs_perf_activity(void);
 void psvs_perf_poll_cpu();
 void psvs_perf_poll_memory();
 void psvs_perf_poll_batt();

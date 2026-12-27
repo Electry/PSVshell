@@ -13,7 +13,6 @@
 int module_get_offset(SceUID pid, SceUID modid, int segidx, size_t offset, uintptr_t *addr);
 int module_get_export_func(SceUID pid, const char *modname, uint32_t libnid, uint32_t funcnid, uintptr_t *func);
 bool ksceAppMgrIsExclusiveProcessRunning();
-bool ksceSblAimgrIsGenuineDolce();
 
 #define PSVS_MAX_HOOKS 18
 static tai_hook_ref_t g_hookrefs[PSVS_MAX_HOOKS];
@@ -57,7 +56,7 @@ static void psvs_input_check(SceCtrlData *pad_data, int count) {
         SceCtrlData kctrl;
         kctrl.buttons = 0;
         for (int i = 0; i < count; i++)
-            ksceKernelMemcpyKernelToUser((uintptr_t)&pad_data[i].buttons, &kctrl.buttons, sizeof(uint32_t));
+            ksceKernelMemcpyKernelToUser(&pad_data[i].buttons, &kctrl.buttons, sizeof(uint32_t));
     }
 }
 
@@ -142,6 +141,8 @@ DECL_FUNC_HOOK_PATCH_FREQ_GETTER(16, scePowerGetGpuClockFrequency,     PSVS_OC_D
 DECL_FUNC_HOOK_PATCH_FREQ_GETTER(17, scePowerGetGpuXbarClockFrequency, PSVS_OC_DEVICE_GPU_XBAR)
 
 int ksceKernelInvokeProcEventHandler_patched(int pid, int ev, int a3, int a4, int *a5, int a6) {
+    if (ev == 1 || ev == 3 || ev == 4 || ev == 5)
+        psvs_perf_invalidate();
     char titleid[sizeof(g_titleid)];
     int ret = ksceKernelLockMutex(g_mutex_procevent_uid, 1, NULL);
     if (ret < 0)
@@ -227,6 +228,8 @@ static int psvs_thread(SceSize args, void *argp) {
         psvs_gui_mode_t mode = psvs_gui_get_mode();
 
         // If in OSD/FULL mode, poll shown info
+        if (fb_or_mode_changed)
+            psvs_perf_invalidate();
         if (mode == PSVS_GUI_MODE_OSD || mode == PSVS_GUI_MODE_FULL) {
             psvs_perf_poll_cpu();
             psvs_perf_poll_batt();
@@ -270,7 +273,8 @@ int module_start(SceSize argc, const void *args) {
     if (ksceSblAimgrIsGenuineDolce())
         g_is_dolce = true;
 
-    psvs_gui_init();
+    if (psvs_gui_init() < 0)
+        return SCE_KERNEL_START_FAILED;
     psvs_profile_init();
 
     tai_module_info_t tai_info;

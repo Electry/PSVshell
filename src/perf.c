@@ -30,6 +30,25 @@ static uint32_t g_perf_frametime_sum = 0;
 static uint8_t g_perf_frametime_n = 0;
 static int g_perf_fps = 0;
 
+// Only the overlay worker owns samples. Process hooks request a new baseline.
+static unsigned g_invalidated = 1;
+static unsigned g_last_display;
+static activity_t g_activity = { .gpu = ACTIVITY_UNAVAILABLE };
+
+void psvs_perf_invalidate(void) {
+    __atomic_store_n(&g_invalidated, 1, __ATOMIC_RELEASE);
+}
+
+const activity_t *psvs_perf_activity(void) {
+    return &g_activity;
+}
+
+static bool read_gpu(gpu_sample_t *sample) {
+    // No verified passive retail source yet. See GPU.md.
+    (void)sample;
+    return false;
+}
+
 int psvs_perf_get_fps() {
     return g_perf_fps;
 }
@@ -55,12 +74,13 @@ psvs_memory_t *psvs_perf_get_memusage() {
 
 void psvs_perf_calc_fps() {
     SceUInt32 tick_now = ksceKernelGetProcessTimeLowCore();
+    __atomic_store_n(&g_last_display, tick_now, __ATOMIC_RELAXED);
     uint32_t frametime = tick_now - g_perf_tick_fps_last;
 
     // Update FPS when enough samples are collected
     if (g_perf_frametime_n > PSVS_PERF_FPS_SAMPLES) {
         uint32_t frametime_avg = g_perf_frametime_sum / g_perf_frametime_n;
-        g_perf_fps = (SECOND + (frametime_avg / 2) + 1) / frametime_avg;
+        g_perf_fps = frametime_avg ? (SECOND + (frametime_avg / 2) + 1) / frametime_avg : 0;
         g_perf_frametime_n = 0;
         g_perf_frametime_sum = 0;
     }
@@ -75,14 +95,27 @@ void psvs_perf_poll_cpu() {
     SceUInt32 tick_diff = tick_now - g_perf_tick_last;
     SceUInt32 tick_q_diff = tick_now - g_perf_tick_q_last;
 
-    SceKernelSystemInfo info;
+    SceKernelSystemInfo info = {0};
     info.size = sizeof(SceKernelSystemInfo);
-    SceThreadmgrForDriver_0x7E280B69(&info);
+    if (!SceThreadmgrForDriver_0x7E280B69 ||
+        SceThreadmgrForDriver_0x7E280B69(&info) < 0) {
+        psvs_perf_invalidate();
+        activity_reset(&g_activity);
+        return;
+    }
+
+    if (__atomic_exchange_n(&g_invalidated, 0, __ATOMIC_ACQUIRE))
+        activity_reset(&g_activity);
+    if (!tick_q_diff) {
+        activity_reset(&g_activity);
+        return;
+    }
 
     // Calculate AVG CPU usage
     if (tick_diff >= PSVS_PERF_CPU_SAMPLERATE) {
         for (int i = 0; i < 4; i++) {
-            g_perf_usage[i] = (int)(100.0f - ((info.cpuInfo[i].idleClock - g_perf_idle_clock_last[i]) / (float)tick_diff) * 100);
+            SceKernelSysClock idle = info.cpuInfo[i].idleClock - g_perf_idle_clock_last[i];
+            g_perf_usage[i] = idle > tick_diff ? 0 : (int)(100.0f - (idle / (float)tick_diff) * 100);
             if (g_perf_usage[i] < 0)
                 g_perf_usage[i] = 0;
             if (g_perf_usage[i] > 100)
@@ -95,8 +128,11 @@ void psvs_perf_poll_cpu() {
 
     // Calculate peak ST CPU usage
     int max_usage = 0;
+    int cores[4];
     for (int i = 0; i < 4; i++) {
-        int usage = (int)(100.0f - ((info.cpuInfo[i].idleClock - g_perf_idle_clock_q_last[i]) / (float)tick_q_diff) * 100);
+        SceKernelSysClock idle = info.cpuInfo[i].idleClock - g_perf_idle_clock_q_last[i];
+        int usage = idle > tick_q_diff ? -1 : (int)(100.0f - (idle / (float)tick_q_diff) * 100);
+        cores[i] = usage;
         if (usage > max_usage)
             max_usage = usage;
         g_perf_idle_clock_q_last[i] = info.cpuInfo[i].idleClock;
@@ -110,6 +146,11 @@ void psvs_perf_poll_cpu() {
     if (g_perf_peak_usage_rotation >= PSVS_PERF_PEAK_SAMPLES)
         g_perf_peak_usage_rotation = 0; // flip
     g_perf_tick_q_last = tick_now;
+
+    unsigned display = __atomic_load_n(&g_last_display, __ATOMIC_RELAXED);
+    g_activity.stale_frames = !display || ksceKernelGetProcessTimeLowCore() - display > 250000;
+    gpu_sample_t sample;
+    activity_update(&g_activity, read_gpu(&sample) ? &sample : NULL, cores, tick_q_diff);
 }
 
 void psvs_perf_poll_memory() {

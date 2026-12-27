@@ -23,9 +23,17 @@ add_executable(${PROJECT_NAME}
   src/main.c
   src/gui.c
   src/perf.c
+  src/activity.c
   src/oc.c
   src/profile.c
 )
+
+option(PSVS_DISCOVERY "Enable manual GPU module discovery" OFF)
+if(PSVS_DISCOVERY)
+  target_sources(${PROJECT_NAME} PRIVATE src/discovery.c)
+  target_compile_definitions(${PROJECT_NAME} PRIVATE PSVS_DISCOVERY)
+  target_link_libraries(${PROJECT_NAME} SceSysrootForDriver_stub)
+endif()
 
 target_link_libraries(${PROJECT_NAME}
   gcc

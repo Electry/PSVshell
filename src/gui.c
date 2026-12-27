@@ -41,6 +41,12 @@ static uint32_t g_gui_input_buttons = 0;
 static psvs_gui_menu_control_t g_gui_menu_control = PSVS_GUI_MENUCTRL_CPU;
 static psvs_gui_mode_t g_gui_mode = PSVS_GUI_MODE_HIDDEN;
 static bool g_gui_mode_changed = false;
+static bool g_show_limit = true;
+#ifdef PSVS_DISCOVERY
+const char *psvs_discover(void);
+static const char *g_diagnostic = "TRI: PROBE";
+#endif
+static bool g_activity_dirty = true;
 
 static bool g_gui_lazydraw_batt = false;
 static bool g_gui_lazydraw_memusage = false;
@@ -86,6 +92,16 @@ void psvs_gui_input_check(uint32_t buttons) {
     }
     // In full menu
     else if (g_gui_mode == PSVS_GUI_MODE_FULL) {
+        if (buttons_new & SCE_CTRL_SQUARE) {
+            g_show_limit = !g_show_limit;
+            g_gui_mode_changed = true;
+        }
+#ifdef PSVS_DISCOVERY
+        if (buttons_new & SCE_CTRL_TRIANGLE) {
+            g_diagnostic = psvs_discover();
+            g_gui_mode_changed = true;
+        }
+#endif
         // Move U/D
         if (buttons_new & SCE_CTRL_DOWN && g_gui_menu_control < PSVS_GUI_MENUCTRL_MAX - 1) {
             g_gui_menu_control++;
@@ -160,7 +176,9 @@ void psvs_gui_set_framebuf(const SceDisplayFrameBuf *pParam) {
 }
 
 bool psvs_gui_fb_res_changed() {
-    bool changed = g_gui_fb_last_width != g_gui_fb.width;
+    static unsigned last_height;
+    bool changed = g_gui_fb_last_width != g_gui_fb.width || last_height != g_gui_fb.height;
+    last_height = g_gui_fb.height;
     if (changed) {
         g_gui_lazydraw_batt = true;
         g_gui_lazydraw_memusage = true;
@@ -224,7 +242,7 @@ static void _psvs_gui_dd_prchar(const char character, int x, int y) {
             uint8_t charByte = g_gui_font[charPosH + (xx_font / 8)];
 
             if ((charByte >> (7 - (xx_font % 8))) & 1) {
-                ksceKernelMemcpyKernelToUser((uintptr_t)(px + xx), &FPS_COLOR, sizeof(rgba_t));
+                ksceKernelMemcpyKernelToUser(px + xx, &FPS_COLOR, sizeof(rgba_t));
             }
         }
     }
@@ -246,6 +264,9 @@ void psvs_gui_clear() {
 }
 
 static void _psvs_gui_prchar(const char character, int x, int y) {
+    if (x < 0 || y < 0 || x + g_gui_font_width * g_gui_font_scale > GUI_WIDTH ||
+        y + g_gui_font_height * g_gui_font_scale > GUI_HEIGHT)
+        return;
     // Draw spaces faster
     if (character == ' ') {
         for (int yy = 0; yy < g_gui_font_height * g_gui_font_scale; yy++) {
@@ -426,6 +447,7 @@ void psvs_gui_draw_osd_template() {
     psvs_gui_set_back_color(0, 0, 0, 255);
     psvs_gui_set_text_color(255, 255, 255, 255);
     psvs_gui_clear();
+    g_activity_dirty = true;
 
     // CPU
     psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(8, 0), "CPU:");
@@ -440,7 +462,100 @@ void psvs_gui_draw_osd_template() {
     _psvs_gui_draw_battery_template(GUI_ANCHOR_RX(14 + GUI_BATT_SIZE_W, 0), GUI_ANCHOR_TY(13, 1));
 }
 
+static void draw_limit(int y, limit_t l) {
+    static const struct {
+        const char *label;
+        uint8_t r, g, b;
+    } styles[] = {
+        [LIMIT_UNKNOWN] = {"UNKNOWN", 170, 170, 170},
+        [LIMIT_NONE] = {"NO CLEAR BOTTLENECK", 100, 225, 130},
+        [LIMIT_CPU] = {"POSSIBLE CPU BOTTLENECK", 255, 170, 65},
+        [LIMIT_GPU] = {"POSSIBLE GPU BOTTLENECK", 110, 175, 255},
+        [LIMIT_BOTH] = {"POSSIBLE CPU + GPU BOTTLENECK", 255, 95, 95},
+        [LIMIT_FPS] = {"FPS LIMITED", 170, 170, 170},
+        [LIMIT_CPU_ONLY] = {"HIGH CPU LOAD - GPU UNKNOWN", 190, 190, 190}
+    };
+    if (!g_show_limit)
+        return;
+    psvs_gui_set_text_color(styles[l].r, styles[l].g, styles[l].b, 255);
+    psvs_gui_printf(10, y, "%-30s", styles[l].label);
+}
+
+static void percentage(int x, int y, int value) {
+    if (value < 0)
+        psvs_gui_print(x, y, " N/A");
+    else
+        psvs_gui_printf(x, y, "%3d%%", value);
+}
+
+static void core_row(int x, int y, int core, int load, rgba_t color) {
+    psvs_gui_set_text_color(255, 255, 255, 255);
+    psvs_gui_printf(x, y, "%d", core);
+    psvs_gui_set_text_color2(color);
+    percentage(x + 106, y, load);
+    int left = GUI_RESCALE_X(x + 13), top = GUI_RESCALE_Y(y + 4);
+    int w = GUI_RESCALE_X(88), h = GUI_RESCALE_Y(5);
+    if (left < 0 || top < 0 || w <= 0 || h <= 0 ||
+        left > GUI_WIDTH - w || top > GUI_HEIGHT - h)
+        return;
+    rgba_t track = { .rgba = {45, 51, 56, 255} };
+    int filled = load < 0 ? 0 : (load * w + 50) / 100;
+    for (int row = 0; row < h; ++row) {
+        rgba_t *out = &g_gui_buffer[(top + row) * GUI_WIDTH + left];
+        for (int col = 0; col < w; ++col)
+            out[col] = col < filled ? color : track;
+    }
+}
+
+static void draw_activity(bool osd) {
+    static int last_cpu[4], last_gpu[4], last_peak;
+    static limit_t last_limit;
+    const activity_t *a = psvs_perf_activity();
+    int peak = psvs_perf_get_peak(), sum = 0;
+    bool dirty = g_activity_dirty || last_limit != a->limit || (!osd && last_peak != peak);
+    for (int i = 0; i < 4; ++i) {
+        int cpu = psvs_perf_get_load(i);
+        dirty |= last_gpu[i] != a->core[i] || (!osd && last_cpu[i] != cpu);
+        last_cpu[i] = cpu;
+        last_gpu[i] = a->core[i];
+        sum += cpu;
+    }
+    if (!dirty)
+        return;
+    g_activity_dirty = false;
+    last_peak = peak;
+    last_limit = a->limit;
+    psvs_gui_set_text_scale(0.5f);
+    psvs_gui_set_text_color(255, 255, 255, 255);
+    if (osd) {
+        psvs_gui_print(10, 58, "GPU AVG");
+        percentage(58, 58, a->gpu);
+        for (int i = 0; i < 4; ++i)
+            percentage(110 + 44 * i, 58, a->core[i]);
+        draw_limit(71, a->limit);
+    } else {
+        rgba_t blue = { .rgba = {110, 175, 255, 255} };
+        psvs_gui_print(10, 67, "CPU AVG");
+        percentage(54, 67, (sum + 2) / 4);
+        psvs_gui_print(90, 67, "PK");
+        percentage(108, 67, peak);
+        psvs_gui_print(158, 67, "GPU AVG");
+        percentage(202, 67, a->gpu);
+        psvs_gui_print(238, 67, "PK");
+        percentage(256, 67, a->gpu_peak);
+        for (int i = 0; i < 4; ++i) {
+            int y = 80 + i * 16;
+            core_row(10, y, i, last_cpu[i], psvs_gui_scale_color(last_cpu[i], 0, 100));
+            core_row(158, y, i, last_gpu[i], blue);
+        }
+        draw_limit(146, a->limit);
+    }
+    psvs_gui_set_text_scale(1.0f);
+    psvs_gui_set_text_color(255, 255, 255, 255);
+}
+
 void psvs_gui_draw_osd_cpu() {
+    draw_activity(true);
     int val;
 
     // Draw AVG load
@@ -496,10 +611,15 @@ void psvs_gui_draw_template() {
     psvs_gui_set_back_color(0, 0, 0, 255);
     psvs_gui_set_text_color(255, 255, 255, 255);
     psvs_gui_clear();
+    g_activity_dirty = true;
 
     // Header
     psvs_gui_set_text_scale(0.5f);
+#ifdef PSVS_DISCOVERY
+    psvs_gui_print(GUI_ANCHOR_CX2(13, 0.5f), 8, g_diagnostic);
+#else
     psvs_gui_printf(GUI_ANCHOR_CX2(13, 0.5f),     GUI_ANCHOR_TY(8, 0), PSVS_VERSION_STRING);
+#endif
     psvs_gui_printf(GUI_ANCHOR_RX2(10, 10, 0.5f), GUI_ANCHOR_TY(8, 0), "by Electry");
     psvs_gui_set_text_scale(1.0f);
 
@@ -508,16 +628,10 @@ void psvs_gui_draw_template() {
     psvs_gui_printf(GUI_ANCHOR_RX(14 + 6 + GUI_BATT_SIZE_W, 1), GUI_ANCHOR_TY(32, 0), "%%");
     _psvs_gui_draw_battery_template(GUI_ANCHOR_RX(14 + GUI_BATT_SIZE_W, 0), GUI_ANCHOR_TY(35, 0));
 
-    // CPU
-    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(44, 1), "CPU:");
-    psvs_gui_printf(GUI_ANCHOR_RX(10, 16), GUI_ANCHOR_TY(44, 1), "%%    %%    %%    %%");
-    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(44, 2), "Peak:");
-    psvs_gui_printf(GUI_ANCHOR_RX(10, 1),  GUI_ANCHOR_TY(44, 2), "%%");
-
     // Memory
-    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(56, 3), "MEM:");
-    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(56, 4), "VMEM:");
-    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(56, 5), "PHY:");
+    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(96, 3), "MEM:");
+    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(96, 4), "VMEM:");
+    psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(96, 5), "PHY:");
 
     // Menu
     psvs_gui_printf(GUI_ANCHOR_CX(15),     GUI_ANCHOR_BY(10, 5), "CPU [         ]");
@@ -581,48 +695,34 @@ void psvs_gui_draw_batt_section() {
 }
 
 void psvs_gui_draw_cpu_section() {
-    int load;
-
-    // Draw AVG load
-    for (int i = 0; i < 4; i++) {
-        load = psvs_perf_get_load(i);
-        psvs_gui_set_text_color2(psvs_gui_scale_color(load, 0, 100));
-        psvs_gui_printf(GUI_ANCHOR_RX(10, 19 - (i * 5)), GUI_ANCHOR_TY(44, 1), "%3d", load);
-    }
-
-    // Draw peak load
-    load = psvs_perf_get_peak();
-    psvs_gui_set_text_color2(psvs_gui_scale_color(load, 0, 100));
-    psvs_gui_printf(GUI_ANCHOR_RX(10, 4), GUI_ANCHOR_TY(44, 2), "%3d", load);
-
-    psvs_gui_set_text_color(255, 255, 255, 255);
+    draw_activity(false);
 }
 
 static void _psvs_gui_draw_memory_usage(int line, int total, int free, int limit) {
     if (total <= 0 && free <= 0) {
-        psvs_gui_printf(GUI_ANCHOR_RX(10, 16), GUI_ANCHOR_TY(56, line), "          unused");
+        psvs_gui_printf(GUI_ANCHOR_RX(10, 16), GUI_ANCHOR_TY(96, line), "          unused");
     }
     else if (total <= limit && total > free) {
-        psvs_gui_printf(GUI_ANCHOR_RX(10, 11), GUI_ANCHOR_TY(56, line), "%-2s /     %-2s",
+        psvs_gui_printf(GUI_ANCHOR_RX(10, 11), GUI_ANCHOR_TY(96, line), "%-2s /     %-2s",
                         psvs_gui_units_from_size(total - free),
                         psvs_gui_units_from_size(total));
 
         psvs_gui_set_text_color2(psvs_gui_scale_color(total - free, total - (total / 10), total + (total / 10)));
-        psvs_gui_printf(GUI_ANCHOR_RX(10, 16), GUI_ANCHOR_TY(56, line), " %3d",
+        psvs_gui_printf(GUI_ANCHOR_RX(10, 16), GUI_ANCHOR_TY(96, line), " %3d",
                         psvs_gui_value_from_size(total - free));
-        psvs_gui_printf(GUI_ANCHOR_RX(10, 7), GUI_ANCHOR_TY(56, line), " %3d",
+        psvs_gui_printf(GUI_ANCHOR_RX(10, 7), GUI_ANCHOR_TY(96, line), " %3d",
                         psvs_gui_value_from_size(total));
 
         psvs_gui_set_text_color(255, 255, 255, 255);
     }
     else {
         psvs_gui_printf(GUI_ANCHOR_RX(10, 15 + (free >= 1024 ? 1 : 0)),
-                        GUI_ANCHOR_TY(56, line),
+                        GUI_ANCHOR_TY(96, line),
                         "         %s free",
                         psvs_gui_units_from_size(free));
         psvs_gui_set_text_color(0, 255, 0, 255);
         psvs_gui_printf(GUI_ANCHOR_RX(10, 11 + (free >= 1024 ? 1 : 0)),
-                        GUI_ANCHOR_TY(56, line),
+                        GUI_ANCHOR_TY(96, line),
                         " %3d",
                         psvs_gui_value_from_size(free));
         psvs_gui_set_text_color(255, 255, 255, 255);
@@ -702,7 +802,12 @@ int psvs_gui_init() {
         return g_gui_buffer_uid;
     }
 
-    ksceKernelGetMemBlockBase(g_gui_buffer_uid, (void **)&g_gui_buffer);
+    int ret = ksceKernelGetMemBlockBase(g_gui_buffer_uid, (void **)&g_gui_buffer);
+    if (ret < 0 || !g_gui_buffer) {
+        ksceKernelFreeMemBlock(g_gui_buffer_uid);
+        g_gui_buffer_uid = -1;
+        return ret < 0 ? ret : -1;
+    }
 
     return 0;
 }
@@ -720,6 +825,9 @@ void psvs_gui_cpy() {
     int x = (g_gui_mode == PSVS_GUI_MODE_OSD) ? 10 : (g_gui_fb.width / 2) - (w / 2);
     int y = (g_gui_mode == PSVS_GUI_MODE_OSD) ? 10 : (g_gui_fb.height / 2) - (h / 2);
 
+    if (w <= 0 || h <= 0 || w > GUI_WIDTH || h > height || x < 0 || y < 0 ||
+        x + w > g_gui_fb.pitch || y + h > g_gui_fb.height)
+        return;
     for (int line = 0; line < h; line++) {
         int xd = 0;
         int xd_line = line * (544.0f / g_gui_fb.height);
@@ -734,9 +842,10 @@ void psvs_gui_cpy() {
             xd = GUI_CORNERS_XD[height - xd_line - 1] * (g_gui_fb.width / 960.0f);
         }
 
+        if (w <= 2 * xd) continue;
         int off = ((line + y) * g_gui_fb.pitch + x + xd);
         ksceKernelMemcpyKernelToUser(
-            (uintptr_t)&((rgba_t *)g_gui_fb.base)[off],
+            &((rgba_t *)g_gui_fb.base)[off],
             &((rgba_t *)g_gui_buffer)[line * GUI_WIDTH + xd],
             sizeof(rgba_t) * (w - xd*2));
     }
