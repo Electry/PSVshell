@@ -41,6 +41,8 @@ static uint32_t g_gui_input_buttons = 0;
 static psvs_gui_menu_control_t g_gui_menu_control = PSVS_GUI_MENUCTRL_CPU;
 static psvs_gui_mode_t g_gui_mode = PSVS_GUI_MODE_HIDDEN;
 static bool g_gui_mode_changed = false;
+static bool g_show_limit = true;
+static bool g_activity_dirty = true;
 
 static bool g_gui_lazydraw_batt = false;
 static bool g_gui_lazydraw_memusage = false;
@@ -86,6 +88,10 @@ void psvs_gui_input_check(uint32_t buttons) {
     }
     // In full menu
     else if (g_gui_mode == PSVS_GUI_MODE_FULL) {
+        if (buttons_new & SCE_CTRL_SQUARE) {
+            g_show_limit = !g_show_limit;
+            g_gui_mode_changed = true;
+        }
         // Move U/D
         if (buttons_new & SCE_CTRL_DOWN && g_gui_menu_control < PSVS_GUI_MENUCTRL_MAX - 1) {
             g_gui_menu_control++;
@@ -224,7 +230,7 @@ static void _psvs_gui_dd_prchar(const char character, int x, int y) {
             uint8_t charByte = g_gui_font[charPosH + (xx_font / 8)];
 
             if ((charByte >> (7 - (xx_font % 8))) & 1) {
-                ksceKernelMemcpyKernelToUser((uintptr_t)(px + xx), &FPS_COLOR, sizeof(rgba_t));
+                ksceKernelMemcpyKernelToUser(px + xx, &FPS_COLOR, sizeof(rgba_t));
             }
         }
     }
@@ -426,6 +432,7 @@ void psvs_gui_draw_osd_template() {
     psvs_gui_set_back_color(0, 0, 0, 255);
     psvs_gui_set_text_color(255, 255, 255, 255);
     psvs_gui_clear();
+    g_activity_dirty = true;
 
     // CPU
     psvs_gui_printf(GUI_ANCHOR_LX(10, 0),  GUI_ANCHOR_TY(8, 0), "CPU:");
@@ -440,7 +447,49 @@ void psvs_gui_draw_osd_template() {
     _psvs_gui_draw_battery_template(GUI_ANCHOR_RX(14 + GUI_BATT_SIZE_W, 0), GUI_ANCHOR_TY(13, 1));
 }
 
+static void draw_activity(bool osd) {
+    static const struct {
+        const char *label;
+        uint8_t r, g, b;
+    } styles[] = {
+        [LIMIT_UNKNOWN] = {"UNKNOWN", 170, 170, 170},
+        [LIMIT_NONE] = {"NO CLEAR BOTTLENECK", 100, 225, 130},
+        [LIMIT_CPU] = {"CPU BOUND", 255, 170, 65},
+        [LIMIT_GPU] = {"GPU BOUND", 110, 175, 255},
+        [LIMIT_BOTH] = {"CPU + GPU BOUND", 255, 95, 95},
+        [LIMIT_FPS] = {"FPS LIMITED", 170, 170, 170}
+    };
+    static int last_gpu;
+    static limit_t last_limit;
+    const activity_t *a = psvs_perf_activity();
+    if (!g_activity_dirty && last_gpu == a->gpu && last_limit == a->limit)
+        return;
+    g_activity_dirty = false;
+    last_gpu = a->gpu;
+    last_limit = a->limit;
+
+    int y = osd ? 58 : GUI_ANCHOR_TY(44, 2);
+    int x = osd ? 10 : GUI_ANCHOR_LX(10, 7);
+    psvs_gui_set_text_color(255, 255, 255, 255);
+    if (osd)
+        psvs_gui_set_text_scale(0.5f);
+    if (a->gpu < 0)
+        psvs_gui_print(x, y, "GPU: N/A ");
+    else
+        psvs_gui_printf(x, y, "GPU: %3d%%", a->gpu);
+
+    if (g_show_limit) {
+        limit_t l = a->limit;
+        psvs_gui_set_text_scale(0.5f);
+        psvs_gui_set_text_color(styles[l].r, styles[l].g, styles[l].b, 255);
+        psvs_gui_printf(10, y + (osd ? 12 : 24), "%-19s", styles[l].label);
+    }
+    psvs_gui_set_text_scale(1.0f);
+    psvs_gui_set_text_color(255, 255, 255, 255);
+}
+
 void psvs_gui_draw_osd_cpu() {
+    draw_activity(true);
     int val;
 
     // Draw AVG load
@@ -496,6 +545,7 @@ void psvs_gui_draw_template() {
     psvs_gui_set_back_color(0, 0, 0, 255);
     psvs_gui_set_text_color(255, 255, 255, 255);
     psvs_gui_clear();
+    g_activity_dirty = true;
 
     // Header
     psvs_gui_set_text_scale(0.5f);
@@ -581,6 +631,7 @@ void psvs_gui_draw_batt_section() {
 }
 
 void psvs_gui_draw_cpu_section() {
+    draw_activity(false);
     int load;
 
     // Draw AVG load
@@ -736,7 +787,7 @@ void psvs_gui_cpy() {
 
         int off = ((line + y) * g_gui_fb.pitch + x + xd);
         ksceKernelMemcpyKernelToUser(
-            (uintptr_t)&((rgba_t *)g_gui_fb.base)[off],
+            &((rgba_t *)g_gui_fb.base)[off],
             &((rgba_t *)g_gui_buffer)[line * GUI_WIDTH + xd],
             sizeof(rgba_t) * (w - xd*2));
     }

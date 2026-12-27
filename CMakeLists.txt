@@ -23,6 +23,7 @@ add_executable(${PROJECT_NAME}
   src/main.c
   src/gui.c
   src/perf.c
+  src/activity.c
   src/oc.c
   src/profile.c
 )
