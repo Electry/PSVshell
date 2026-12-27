@@ -6,6 +6,7 @@
 
 #define ACTIVITY_SAMPLES 30
 #define ACTIVITY_UNAVAILABLE (-1)
+#define ALL_CORES 15u
 
 #ifndef ACTIVITY_ENTER
 #define ACTIVITY_ENTER 92
@@ -18,31 +19,41 @@
 #endif
 
 typedef enum {
-    LIMIT_UNKNOWN, LIMIT_NONE, LIMIT_CPU, LIMIT_GPU, LIMIT_BOTH, LIMIT_FPS
+    LIMIT_UNKNOWN, LIMIT_NONE, LIMIT_CPU, LIMIT_GPU, LIMIT_BOTH, LIMIT_FPS,
+    LIMIT_CPU_ONLY
 } limit_t;
 
-// Coherent cumulative microseconds. Each core counts the union of its
-// execution intervals across all pipelines. Never sum overlapping jobs.
+typedef enum { GPU_NONE, GPU_BUSY_US, GPU_JOB_UNION } gpu_source_t;
+
+// Coherent cumulative wall microseconds. Only complete, validated coverage
+// may set a bit. A provider must change epoch across power or clock resets.
 typedef struct {
-    uint32_t time_us;
-    uint32_t busy_us[4];
-    uint32_t epoch; // changes on reset, power transition or discontinuity
-    bool capped;    // independent proof of a frame limiter blocking progress
-    bool waiting;   // known synchronization ambiguity
+    uint32_t time_us, busy_us[4], epoch;
+    unsigned mask;
+    gpu_source_t source;
+    bool capped, waiting;
 } gpu_sample_t;
 
 typedef struct {
+    uint32_t elapsed;
+    unsigned cpu, cpu_avg, gpu, gpu_avg;
+    bool capped;
+} load_window_t;
+
+typedef struct {
     gpu_sample_t last;
-    bool primed;
-    struct {
-        uint32_t elapsed, cpu, gpu;
-        bool capped;
-    } samples[ACTIVITY_SAMPLES];
-    unsigned next, count;
-    int gpu;
+    load_window_t samples[ACTIVITY_SAMPLES];
+    unsigned next, count, mask;
+    int core[4], gpu, gpu_peak;
+    gpu_source_t source;
     limit_t limit;
+    bool stale_frames;
 } activity_t;
 
+// Sorted, clipped [begin,end) jobs in one interval, relative to its start.
+typedef struct { unsigned core, begin, end; } gpu_job_t;
+bool gpu_accumulate(gpu_sample_t *s, const gpu_job_t *jobs, unsigned count,
+                    uint32_t duration);
 void activity_reset(activity_t *state);
 void activity_update(activity_t *state, const gpu_sample_t *sample,
                      const int cpu[4], uint32_t elapsed_us);

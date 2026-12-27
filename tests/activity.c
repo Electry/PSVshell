@@ -8,7 +8,7 @@ static int cores[4];
 
 static void start(void) {
     activity_reset(&a);
-    s = (gpu_sample_t){0};
+    s = (gpu_sample_t){ .mask = ALL_CORES, .source = GPU_BUSY_US };
     activity_update(&a, &s, cores, 50000);
     assert(a.gpu == ACTIVITY_UNAVAILABLE && a.limit == LIMIT_UNKNOWN);
 }
@@ -116,5 +116,66 @@ int main(void) {
         run(1, 0, i);
         assert(a.gpu == i);
     }
+    // Only one GPU core is saturated. The average must not hide it.
+    start();
+    for (int i = 0; i < 30; ++i) {
+        s.time_us += 50000;
+        s.busy_us[3] += 50000;
+        activity_update(&a, &s, (int[4]){10}, 50000);
+    }
+    assert(a.limit == LIMIT_GPU && a.core[3] == 100 && a.core[0] == 0);
+    assert(a.gpu_peak == 100 && a.gpu == 25 && a.mask == ALL_CORES);
+    s.mask = 13;
+    run(1, 0, 30);
+    assert(a.mask == 13 && a.core[1] == -1 && a.core[2] == 30);
+    assert(a.gpu == -1 && a.gpu_peak == -1 && a.limit == LIMIT_UNKNOWN);
+    s.mask = ALL_CORES;
+    run(1, 0, 40);
+    assert(a.mask == 13);
+    run(1, 0, 40);
+    assert(a.mask == ALL_CORES && a.gpu == 40);
+    s.source = GPU_NONE;
+    run(1, 0, 100);
+    assert(!a.mask && a.gpu == -1 && a.limit == LIMIT_UNKNOWN);
+
+    // CPU-only fallback needs a fresh window after a process switch.
+    activity_reset(&a);
+    for (int i = 0; i < 25; ++i)
+        activity_update(&a, NULL, (int[4]){99, 10, 20, 0}, 50000);
+    assert(a.limit == LIMIT_CPU_ONLY && a.gpu == -1);
+    a.stale_frames = true;
+    activity_update(&a, NULL, (int[4]){99}, 50000);
+    assert(a.limit == LIMIT_UNKNOWN);
+    activity_reset(&a);
+    activity_update(&a, NULL, (int[4]){100}, 50000);
+    assert(a.limit == LIMIT_UNKNOWN);
+
+    // Per-core union of concurrent and nested jobs. Invalid input is atomic.
+    gpu_job_t jobs[] = {{0,0,30000},{1,0,50000},{0,1000,2000},
+                        {0,20000,40000},{2,0,10000}};
+    s = (gpu_sample_t){.source = GPU_JOB_UNION, .mask = ALL_CORES};
+    activity_update(&a, &s, cores, 50000);
+    assert(gpu_accumulate(&s, jobs, 5, 50000));
+    activity_update(&a, &s, cores, 50000);
+    assert(a.core[0] == 80 && a.core[1] == 100 && a.core[2] == 20 && !a.core[3]);
+    assert(a.gpu == 50 && a.gpu_peak == 100 && a.source == GPU_JOB_UNION);
+    jobs[4].core = 4;
+    assert(!gpu_accumulate(&s, jobs, 5, 50000));
+    assert(s.time_us == 50000 && s.busy_us[0] == 40000);
+    jobs[4].core = 0;
+    assert(!gpu_accumulate(&s, jobs, 5, 50000));
+    s.epoch++;
+    assert(gpu_accumulate(&s, NULL, 0, 50000));
+    activity_update(&a, &s, cores, 50000);
+    assert(!a.mask && a.gpu == -1);
+    run(1, 10, 0);
+    assert(a.mask == ALL_CORES && a.gpu == 0);
+    start();
+    for (int i = 0; i < 25; ++i) {
+        s.time_us += 50000;
+        activity_update(&a, &s, (int[4]){90,90,90,90}, 50000);
+    }
+    assert(a.limit == LIMIT_CPU);
+
     puts("activity tests passed");
 }

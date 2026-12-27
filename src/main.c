@@ -273,7 +273,8 @@ int module_start(SceSize argc, const void *args) {
     if (ksceSblAimgrIsGenuineDolce())
         g_is_dolce = true;
 
-    psvs_gui_init();
+    if (psvs_gui_init() < 0)
+        return SCE_KERNEL_START_FAILED;
     psvs_profile_init();
 
     tai_module_info_t tai_info;

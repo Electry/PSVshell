@@ -32,6 +32,7 @@ static int g_perf_fps = 0;
 
 // Only the overlay worker owns samples. Process hooks request a new baseline.
 static unsigned g_invalidated = 1;
+static unsigned g_last_display;
 static activity_t g_activity = { .gpu = ACTIVITY_UNAVAILABLE };
 
 void psvs_perf_invalidate(void) {
@@ -73,12 +74,13 @@ psvs_memory_t *psvs_perf_get_memusage() {
 
 void psvs_perf_calc_fps() {
     SceUInt32 tick_now = ksceKernelGetProcessTimeLowCore();
+    __atomic_store_n(&g_last_display, tick_now, __ATOMIC_RELAXED);
     uint32_t frametime = tick_now - g_perf_tick_fps_last;
 
     // Update FPS when enough samples are collected
     if (g_perf_frametime_n > PSVS_PERF_FPS_SAMPLES) {
         uint32_t frametime_avg = g_perf_frametime_sum / g_perf_frametime_n;
-        g_perf_fps = (SECOND + (frametime_avg / 2) + 1) / frametime_avg;
+        g_perf_fps = frametime_avg ? (SECOND + (frametime_avg / 2) + 1) / frametime_avg : 0;
         g_perf_frametime_n = 0;
         g_perf_frametime_sum = 0;
     }
@@ -145,6 +147,8 @@ void psvs_perf_poll_cpu() {
         g_perf_peak_usage_rotation = 0; // flip
     g_perf_tick_q_last = tick_now;
 
+    unsigned display = __atomic_load_n(&g_last_display, __ATOMIC_RELAXED);
+    g_activity.stale_frames = !display || ksceKernelGetProcessTimeLowCore() - display > 250000;
     gpu_sample_t sample;
     activity_update(&g_activity, read_gpu(&sample) ? &sample : NULL, cores, tick_q_diff);
 }

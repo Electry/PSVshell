@@ -3,7 +3,7 @@
 
 // scaling done internally
 #define GUI_WIDTH  308
-#define GUI_HEIGHT 344
+#define GUI_HEIGHT 384
 
 #define GUI_OSD_HEIGHT 88
 
