@@ -27,6 +27,7 @@ static float g_gui_fb_h_ratio = 1.0f;
 
 static rgba_t *g_gui_buffer;
 static SceUID g_gui_buffer_uid = -1;
+static SceUID g_gui_buffer_mutex_uid = -1;
 
 static const unsigned char *g_gui_font = FONT_TER_U24B;
 static unsigned char g_gui_font_width  = 12;
@@ -71,17 +72,54 @@ static psvs_oc_device_t _psvs_gui_get_selected_device() {
     return _psvs_gui_get_device_from_menuctrl(g_gui_menu_control);
 }
 
+// The buffer takes 416 KiB of kernel memory, so it is only there while the menu is shown.
+static bool _psvs_gui_alloc_buffer() {
+    int size = (GUI_WIDTH * GUI_HEIGHT * sizeof(rgba_t) + 0xfff) & ~0xfff;
+    void *base = NULL;
+
+    g_gui_buffer_uid = ksceKernelAllocMemBlock("psvs_gui", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW, size, NULL);
+    if (g_gui_buffer_uid < 0)
+        return false;
+
+    if (ksceKernelGetMemBlockBase(g_gui_buffer_uid, &base) < 0) {
+        ksceKernelFreeMemBlock(g_gui_buffer_uid);
+        g_gui_buffer_uid = -1;
+        return false;
+    }
+
+    g_gui_buffer = base;
+    return true;
+}
+
+static void _psvs_gui_free_buffer() {
+    if (g_gui_buffer_uid < 0)
+        return;
+
+    // Wait for the display hook if it is copying
+    ksceKernelLockMutex(g_gui_buffer_mutex_uid, 1, NULL);
+    g_gui_buffer = NULL;
+    ksceKernelUnlockMutex(g_gui_buffer_mutex_uid, 1);
+
+    ksceKernelFreeMemBlock(g_gui_buffer_uid);
+    g_gui_buffer_uid = -1;
+}
+
 void psvs_gui_input_check(uint32_t buttons) {
     uint32_t buttons_new = buttons & ~g_gui_input_buttons;
 
     // Toggle menu
     if (buttons & SCE_CTRL_SELECT) {
         if (buttons_new & SCE_CTRL_UP && g_gui_mode < PSVS_GUI_MODE_MAX - 1) {
-            g_gui_mode++; // Show
-            g_gui_mode_changed = true;
+            // Stay hidden if there is no memory for the menu
+            if (g_gui_mode != PSVS_GUI_MODE_HIDDEN || _psvs_gui_alloc_buffer()) {
+                g_gui_mode++; // Show
+                g_gui_mode_changed = true;
+            }
         } else if (buttons_new & SCE_CTRL_DOWN && g_gui_mode > 0) {
             g_gui_mode--; // Hide
             g_gui_mode_changed = true;
+            if (g_gui_mode == PSVS_GUI_MODE_HIDDEN)
+                _psvs_gui_free_buffer();
         }
     }
     // In full menu
@@ -696,23 +734,17 @@ void psvs_gui_draw_menu() {
 }
 
 int psvs_gui_init() {
-    int size = (GUI_WIDTH * GUI_HEIGHT * sizeof(rgba_t) + 0xfff) & ~0xfff;
-    g_gui_buffer_uid = ksceKernelAllocMemBlock("psvs_gui", SCE_KERNEL_MEMBLOCK_TYPE_KERNEL_RW, size, NULL);
-    if (g_gui_buffer_uid < 0) {
-        return g_gui_buffer_uid;
-    }
-
-    ksceKernelGetMemBlockBase(g_gui_buffer_uid, (void **)&g_gui_buffer);
-
-    return 0;
+    g_gui_buffer_mutex_uid = ksceKernelCreateMutex("psvs_mutex_gui", 0, 0, NULL);
+    return g_gui_buffer_mutex_uid < 0 ? g_gui_buffer_mutex_uid : 0;
 }
 
 void psvs_gui_deinit() {
-    if (g_gui_buffer_uid >= 0)
-        ksceKernelFreeMemBlock(g_gui_buffer_uid);
+    _psvs_gui_free_buffer();
+    if (g_gui_buffer_mutex_uid >= 0)
+        ksceKernelDeleteMutex(g_gui_buffer_mutex_uid);
 }
 
-void psvs_gui_cpy() {
+static void _psvs_gui_cpy() {
     int height = (g_gui_mode == PSVS_GUI_MODE_OSD) ? GUI_OSD_HEIGHT : GUI_HEIGHT;
 
     int w = (int)(GUI_WIDTH * (g_gui_fb.width / 960.0f));
@@ -740,4 +772,14 @@ void psvs_gui_cpy() {
             &((rgba_t *)g_gui_buffer)[line * GUI_WIDTH + xd],
             sizeof(rgba_t) * (w - xd*2));
     }
+}
+
+void psvs_gui_cpy() {
+    if (ksceKernelLockMutex(g_gui_buffer_mutex_uid, 1, NULL) < 0)
+        return;
+
+    if (g_gui_buffer != NULL) // The menu may have been hidden in the meantime
+        _psvs_gui_cpy();
+
+    ksceKernelUnlockMutex(g_gui_buffer_mutex_uid, 1);
 }
